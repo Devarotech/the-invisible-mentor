@@ -1,113 +1,94 @@
-import { NextResponse } from "next/server";
-import { eq, and } from "drizzle-orm";
+import { owner, fail } from "@/lib/student";
 import { getDb } from "@/lib/db";
 import {
   students,
   examPreparations,
-  subjects,
   studentSubjects,
+  subjects,
   topics,
-  learningObjectives,
 } from "@/lib/db/schema";
-import { curriculumV1 } from "@/lib/curriculum/model";
-
-const exams = new Set(["JAMB", "WAEC", "NECO"]);
-
-type SetupBody = {
-  name?: string;
-  exam?: string;
-  subjects?: string[];
-  goal?: string;
-};
+import { curriculumV1, type Exam } from "@/lib/curriculum/model";
+import { sql } from "drizzle-orm";
 
 export async function POST(request: Request) {
   try {
-    const body = (await request.json()) as SetupBody;
-
-    if (!body.name || body.name.trim().length < 2) {
-      return NextResponse.json({ error: "A valid name is required." }, { status: 400 });
-    }
-
-    if (!body.exam || !exams.has(body.exam)) {
-      return NextResponse.json({ error: "A valid exam is required." }, { status: 400 });
-    }
-
-    if (!Array.isArray(body.subjects) || body.subjects.length === 0) {
-      return NextResponse.json({ error: "Choose at least one subject." }, { status: 400 });
-    }
-
+    const authUserId = await owner(request);
+    if (typeof authUserId !== "string") return authUserId;
+    const b = await request.json().catch(() => null);
+    const exam: Exam = b?.exam;
+    if (
+      !b ||
+      typeof b.name !== "string" ||
+      b.name.trim().length < 2 ||
+      b.name.length > 50 ||
+      typeof b.goal !== "string" ||
+      b.goal.trim().length < 3 ||
+      b.goal.length > 300 ||
+      !["JAMB", "NECO", "WAEC"].includes(exam) ||
+      !Array.isArray(b.subjects) ||
+      !b.subjects.length ||
+      ![15, 30, 45, 60, 90, 120].includes(b.minutes)
+    )
+      return fail("Check profile fields.");
+    const selected = curriculumV1.subjects.filter((s) =>
+      b.subjects.includes(s.name),
+    );
+    if (selected.length !== b.subjects.length)
+      return fail("Choose supported subjects.");
     const db = getDb();
-
-    const [student] = await db.insert(students).values({
-      displayName: body.name.trim(),
-      careerGoal: body.goal?.trim() || null,
-    }).returning();
-
-    const [examPreparation] = await db.insert(examPreparations).values({
-      studentId: student.id,
-      exam: body.exam as "JAMB" | "WAEC" | "NECO",
-      active: true,
-    }).returning();
-
-    const selected = [...new Set(body.subjects.map((value) => value.trim()).filter(Boolean))];
-    const subjectRecords: { id: string; name: string; slug: string }[] = [];
-
-    for (const name of selected) {
-      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-
-      const existing = await db.select().from(subjects).where(eq(subjects.slug, slug)).limit(1);
-      const subject = existing[0] ?? (await db.insert(subjects).values({ name, slug }).returning())[0];
-      subjectRecords.push(subject);
-    }
-
-    for (const subject of subjectRecords) {
-      await db.insert(studentSubjects).values({
-        studentId: student.id,
-        subjectId: subject.id,
-        exam: body.exam as "JAMB" | "WAEC" | "NECO",
-      }).onConflictDoNothing();
-
-      const curriculumSubject = curriculumV1.subjects.find(
-        (item) => item.name.toLowerCase() === subject.name.toLowerCase(),
+    const studentId = crypto.randomUUID();
+    const profile = db
+      .insert(students)
+      .values({
+        id: studentId,
+        authUserId,
+        displayName: b.name.trim(),
+        careerGoal: b.goal.trim(),
+        studyAvailabilityMinutes: b.minutes,
+      });
+    const prep = db.insert(examPreparations).values({ studentId, exam });
+    const writes = [];
+    for (const s of selected) {
+      writes.push(
+        db
+          .insert(subjects)
+          .values({ slug: s.id, name: s.name })
+          .onConflictDoNothing(),
       );
-
-      if (!curriculumSubject) continue;
-
-      for (const topic of curriculumSubject.topics) {
-        const existingTopic = await db
-          .select()
-          .from(topics)
-          .where(and(eq(topics.subjectId, subject.id), eq(topics.slug, topic.id)))
-          .limit(1);
-
-        const topicWasCreated = !existingTopic[0];
-        const topicRecord = existingTopic[0] ?? (await db.insert(topics).values({
-          subjectId: subject.id,
-          title: topic.title,
-          slug: topic.id,
-          description: topic.description ?? null,
-          curriculumVersion: curriculumV1.version,
-          examRelevance: topic.examRelevance?.[body.exam as "JAMB" | "WAEC" | "NECO"] ?? 1,
-        }).returning())[0];
-
-        if (!topicWasCreated) continue;
-
-        for (const objective of topic.subtopics.flatMap((node) => node.objectives ?? [])) {
-          await db.insert(learningObjectives).values({
-            topicId: topicRecord.id,
-            title: objective.title,
-            description: objective.description,
-          });
+      const subjectId = sql`(select id from subjects where slug=${s.id})`;
+      writes.push(
+        db.insert(studentSubjects).values({ studentId, subjectId, exam }),
+      );
+      for (const t of s.topics) {
+        const tid = crypto.randomUUID();
+        writes.push(
+          db
+            .insert(topics)
+            .values({
+              id: tid,
+              subjectId,
+              slug: t.id,
+              title: t.title,
+              description: t.description,
+              curriculumVersion: curriculumV1.version,
+            })
+            .onConflictDoNothing(),
+        );
+        for (const o of t.subtopics.flatMap((sub) => sub.objectives ?? [])) {
+          writes.push(
+            db.execute(
+              sql`insert into learning_objectives(topic_id,title,description) select id,${o.title},${o.description} from topics where id=${tid}`,
+            ),
+          );
         }
       }
     }
-
-    return NextResponse.json({
-      studentId: student.id,
-      examPreparationId: examPreparation.id,
-    });
-  } catch (error) {
-    console.error("Student setup failed:", error);
-    return NextResponse.json({ error: "Unable to create the student profile." }, { status: 500 });
+    await db.batch([profile, prep, ...writes]);
+    return Response.json({ ok: true });
+  } catch {
+    return fail(
+      "Profile could not be saved. Check your dashboard before retrying.",
+      500,
+    );
   }
 }

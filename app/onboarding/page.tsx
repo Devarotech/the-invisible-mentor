@@ -1,4 +1,5 @@
 "use client";
+import { leave } from "@/app/account/actions";
 
 import { useMemo, useState } from "react";
 import Link from "next/link";
@@ -6,10 +7,13 @@ import { ArrowRight, Check } from "lucide-react";
 import { useRouter } from "next/navigation";
 
 const steps = ["About you", "Your exam", "Subjects", "Your goal"];
-const subjects = ["Mathematics", "English", "Physics", "Chemistry", "Biology", "Economics"];
+import { questions } from "@/lib/questions";
+const subjects = questions.map((q) => q.subject);
 
 export default function Onboarding() {
   const router = useRouter();
+  const [minutes, setMinutes] = useState(30);
+  const [busy, setBusy] = useState(false);
   const [step, setStep] = useState(0);
   const [name, setName] = useState("");
   const [exam, setExam] = useState("JAMB");
@@ -28,13 +32,19 @@ export default function Onboarding() {
     setSelectedSubjects((current) =>
       current.includes(subject)
         ? current.filter((item) => item !== subject)
-        : [...current, subject]
+        : [...current, subject],
     );
   }
 
   async function continueStep() {
     if (!canContinue) {
-      setError(step === 0 ? "Please enter your name." : step === 2 ? "Choose at least one subject." : "Tell your mentor what you want to achieve.");
+      setError(
+        step === 0
+          ? "Please enter your name."
+          : step === 2
+            ? "Choose at least one subject."
+            : "Tell your mentor what you want to achieve.",
+      );
       return;
     }
     setError("");
@@ -49,10 +59,11 @@ export default function Onboarding() {
       exam,
       subjects: selectedSubjects,
       goal: goal.trim(),
-      createdAt: new Date().toISOString(),
+      minutes,
       onboardingVersion: 1,
     };
 
+    setBusy(true);
     try {
       const response = await fetch("/api/student/setup", {
         method: "POST",
@@ -60,27 +71,34 @@ export default function Onboarding() {
         body: JSON.stringify(profile),
       });
 
+      if (response.status === 401) return router.replace("/account");
       const data = await response.json();
 
       if (!response.ok) {
-        setError(data.error ?? "We could not save your profile. Please try again.");
+        setError(
+          data.error ?? "We could not save your profile. Please try again.",
+        );
         return;
       }
 
-      localStorage.setItem(
-        "invisible-mentor-profile",
-        JSON.stringify({ ...profile, studentId: data.studentId }),
-      );
       router.push("/diagnostic");
     } catch {
       setError("We could not reach the learning service. Please try again.");
+    } finally {
+      setBusy(false);
     }
   }
 
   return (
     <main className="min-h-screen bg-slate-950 px-5 py-8 text-white">
       <div className="mx-auto max-w-3xl">
-        <Link href="/" className="text-sm text-slate-400 transition hover:text-white">
+        <form action={leave}>
+          <button className="float-right underline">Sign out</button>
+        </form>
+        <Link
+          href="/"
+          className="text-sm text-slate-400 transition hover:text-white"
+        >
           ← The Invisible Mentor
         </Link>
 
@@ -101,9 +119,15 @@ export default function Onboarding() {
           {step === 0 && (
             <>
               <h1 className="text-3xl font-bold">Let’s get to know you.</h1>
-              <p className="mt-2 text-slate-400">Your mentor needs a little context before teaching you.</p>
-              <label className="mt-8 block text-sm font-medium text-slate-300">Your name</label>
+              <p className="mt-2 text-slate-400">
+                Your mentor needs a little context before teaching you.
+              </p>
+              <label className="mt-8 block text-sm font-medium text-slate-300">
+                Nickname
+              </label>
               <input
+                maxLength={50}
+                aria-label="Nickname"
                 autoFocus
                 value={name}
                 onChange={(event) => setName(event.target.value)}
@@ -115,8 +139,12 @@ export default function Onboarding() {
 
           {step === 1 && (
             <>
-              <h1 className="text-3xl font-bold">Which exam are you preparing for?</h1>
-              <p className="mt-2 text-slate-400">You can change this later if your plan changes.</p>
+              <h1 className="text-3xl font-bold">
+                Which exam are you preparing for?
+              </h1>
+              <p className="mt-2 text-slate-400">
+                Choose one exam for this pilot.
+              </p>
               <div className="mt-8 grid gap-3 sm:grid-cols-3">
                 {["JAMB", "WAEC", "NECO"].map((item) => (
                   <button
@@ -126,7 +154,9 @@ export default function Onboarding() {
                     className={`rounded-2xl border p-5 text-left transition ${exam === item ? "border-blue-500 bg-blue-500/10" : "border-white/10 hover:border-white/30"}`}
                   >
                     <span className="font-bold">{item}</span>
-                    <span className="mt-1 block text-xs text-slate-400">Build my preparation around this exam</span>
+                    <span className="mt-1 block text-xs text-slate-400">
+                      Build my preparation around this exam
+                    </span>
                   </button>
                 ))}
               </div>
@@ -135,9 +165,14 @@ export default function Onboarding() {
 
           {step === 2 && (
             <>
-              <h1 className="text-3xl font-bold">What subjects are you taking?</h1>
-              <p className="mt-2 text-slate-400">Pick every subject you want your mentor to track.</p>
-              <div className="mt-8 grid grid-cols-2 gap-3 sm:grid-cols-3">
+              <h1 className="text-3xl font-bold">
+                What subjects are you taking?
+              </h1>
+              <p className="mt-2 text-slate-400">
+                Choose from four pilot subjects. Chemistry and Economics are
+                coming later.
+              </p>
+              <div className="mt-8 grid grid-cols-1 sm:grid-cols-2 gap-3 sm:grid-cols-3">
                 {subjects.map((subject) => {
                   const selected = selectedSubjects.includes(subject);
                   return (
@@ -148,7 +183,9 @@ export default function Onboarding() {
                       className={`flex items-center justify-between rounded-2xl border p-4 text-left transition ${selected ? "border-blue-500 bg-blue-500/10" : "border-white/10 hover:border-white/30"}`}
                     >
                       <span>{subject}</span>
-                      {selected && <Check size={17} className="text-blue-400" />}
+                      {selected && (
+                        <Check size={17} className="text-blue-400" />
+                      )}
                     </button>
                   );
                 })}
@@ -158,9 +195,29 @@ export default function Onboarding() {
 
           {step === 3 && (
             <>
-              <h1 className="text-3xl font-bold">What do you want to achieve?</h1>
-              <p className="mt-2 text-slate-400">Your goal helps the mentor understand where you are going.</p>
+              <h1 className="text-3xl font-bold">
+                What do you want to achieve?
+              </h1>
+              <p className="mt-2 text-slate-400">
+                Your goal helps the mentor understand where you are going.
+              </p>
+              <label className="block mt-4">
+                Daily study time{" "}
+                <select
+                  className="bg-slate-900 p-2"
+                  value={minutes}
+                  onChange={(e) => setMinutes(Number(e.target.value))}
+                >
+                  {[15, 30, 45, 60, 90, 120].map((m) => (
+                    <option key={m} value={m}>
+                      {m} minutes
+                    </option>
+                  ))}
+                </select>
+              </label>
               <textarea
+                maxLength={300}
+                aria-label="Study goal"
                 autoFocus
                 value={goal}
                 onChange={(event) => setGoal(event.target.value)}
@@ -175,7 +232,7 @@ export default function Onboarding() {
           <div className="mt-10 flex justify-between gap-3">
             <button
               type="button"
-              disabled={step === 0}
+              disabled={busy || step === 0}
               onClick={() => {
                 setError("");
                 setStep((current) => Math.max(0, current - 1));
@@ -187,6 +244,7 @@ export default function Onboarding() {
 
             <button
               type="button"
+              disabled={busy}
               onClick={continueStep}
               className="inline-flex items-center gap-2 rounded-full bg-blue-600 px-6 py-3 font-semibold transition hover:bg-blue-500"
             >

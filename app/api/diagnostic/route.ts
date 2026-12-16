@@ -1,19 +1,18 @@
-import { NextResponse } from "next/server";
-import { and, eq } from "drizzle-orm";
+import { current, fail } from "@/lib/student";
+import { questions } from "@/lib/questions";
 import { getDb } from "@/lib/db";
 import {
-  assessmentAttempts,
-  examPreparations,
-  students,
   subjects,
-  topicMastery,
   topics,
+  topicMastery,
+  assessmentAttempts,
 } from "@/lib/db/schema";
 import { calculateTopicMastery } from "@/lib/learning/mastery";
-
-const exams = new Set(["JAMB", "WAEC", "NECO"]);
-
-const diagnosticAnswerKey: Record<string, { subject: string; correctAnswer: string }> = {
+import { eq, and } from "drizzle-orm";
+const diagnosticAnswerKey: Record<
+  string,
+  { subject: string; correctAnswer: string }
+> = {
   "math-algebra": { subject: "Mathematics", correctAnswer: "4" },
   "english-vocabulary": { subject: "English", correctAnswer: "Quick" },
   "physics-motion": { subject: "Physics", correctAnswer: "Speed" },
@@ -26,128 +25,70 @@ type Answer = {
   answer: string;
 };
 
-type Body = {
-  studentId?: string;
-  exam?: string;
-  answers?: Answer[];
-};
-
 export async function POST(request: Request) {
   try {
-    const body = (await request.json()) as Body;
-
-    if (!body.studentId || !body.exam || !exams.has(body.exam) || !Array.isArray(body.answers) || body.answers.length === 0) {
-      return NextResponse.json({ error: "Incomplete diagnostic submission." }, { status: 400 });
-    }
-
-    const answersAreValid = body.answers.every((item) => {
-      const expected = diagnosticAnswerKey[item.topicId];
-      return Boolean(
-        expected &&
-        expected.subject === item.subject &&
-        typeof item.answer === "string" &&
-        item.answer.length > 0
-      );
-    });
-
-    if (!answersAreValid) {
-      return NextResponse.json({ error: "The diagnostic contains an unsupported question or answer." }, { status: 400 });
-    }
-
+    const profile = await current(request);
+    if (profile instanceof Response) return profile;
+    const { studentId, exam, baseline } = profile;
+    if (baseline.total) return fail("Already completed.", 409);
+    const body = await request.json().catch(() => null);
+    const expected = questions.filter((q) =>
+      profile.subjects.includes(q.subject),
+    );
+    if (
+      !expected.length ||
+      !Array.isArray(body?.answers) ||
+      body.answers.length !== expected.length
+    )
+      return fail("Incomplete quiz.");
     const db = getDb();
-    const student = await db.select().from(students).where(eq(students.id, body.studentId)).limit(1);
-
-    if (!student[0]) {
-      return NextResponse.json({ error: "Student profile not found." }, { status: 404 });
-    }
-
-    const exam = body.exam as "JAMB" | "WAEC" | "NECO";
-    const preparation = await db
-      .select()
-      .from(examPreparations)
-      .where(and(eq(examPreparations.studentId, body.studentId), eq(examPreparations.exam, exam)))
-      .limit(1);
-
-    if (!preparation[0]) {
-      return NextResponse.json({ error: "Exam preparation not found." }, { status: 404 });
-    }
-
-    const score = body.answers.filter(
-      (item) => item.answer === diagnosticAnswerKey[item.topicId].correctAnswer,
-    ).length;
-
-    for (const item of body.answers) {
-      const subject = await db
-        .select({ id: subjects.id })
-        .from(subjects)
-        .where(eq(subjects.name, item.subject))
-        .limit(1);
-
-      const topic = subject[0]
-        ? await db
-            .select({ id: topics.id })
-            .from(topics)
-            .where(and(eq(topics.subjectId, subject[0].id), eq(topics.slug, item.topicId)))
-            .limit(1)
-        : [];
-
-      await db.insert(assessmentAttempts).values({
-        studentId: body.studentId,
-        topicId: topic[0]?.id ?? null,
-        exam,
-        answer: item.answer,
-        isCorrect: item.answer === diagnosticAnswerKey[item.topicId].correctAnswer,
-        attemptNumber: 1,
-        metadata: { source: "diagnostic", curriculumTopicId: item.topicId },
-      });
-
-      if (topic[0]) {
-        const previous = await db
-          .select()
-          .from(assessmentAttempts)
-          .where(and(
-            eq(assessmentAttempts.studentId, body.studentId),
-            eq(assessmentAttempts.topicId, topic[0].id),
-            eq(assessmentAttempts.exam, exam),
-          ));
-
-        const mastery = calculateTopicMastery(
-          item.subject,
-          item.topicId,
-          previous.map((attempt) => ({ correct: attempt.isCorrect })),
-        );
-
-        await db.insert(topicMastery).values({
-          studentId: body.studentId,
-          topicId: topic[0].id,
-          exam,
-          score: mastery.score,
-          level: mastery.level,
-          attempts: mastery.attempts,
-          correct: mastery.correct,
-          recentAccuracy: mastery.recentAccuracy,
-        }).onConflictDoUpdate({
-          target: [topicMastery.studentId, topicMastery.topicId, topicMastery.exam],
-          set: {
+    const writes = [];
+    let score = 0;
+    for (const q of expected) {
+      const item = body.answers.find((a: Answer) => a?.topicId === q.topicId);
+      if (item?.subject !== q.subject || !q.options.includes(item.answer))
+        return fail("Invalid answer.");
+      const [topic] = await db
+        .select({ id: topics.id })
+        .from(topics)
+        .innerJoin(subjects, eq(subjects.id, topics.subjectId))
+        .where(and(eq(subjects.name, q.subject), eq(topics.slug, q.topicId)));
+      if (!topic) return fail("Topic unavailable.", 503);
+      const correct =
+        item.answer === diagnosticAnswerKey[q.topicId].correctAnswer;
+      if (correct) score++;
+      const mastery = calculateTopicMastery(q.subject, q.topicId, [
+        { correct },
+      ]);
+      const key = { studentId, exam, topicId: topic.id };
+      // The unique mastery key gates concurrent first submissions in the same transaction.
+      writes.push(
+        db
+          .insert(topicMastery)
+          .values({
+            ...key,
             score: mastery.score,
             level: mastery.level,
-            attempts: mastery.attempts,
+            attempts: 1,
             correct: mastery.correct,
             recentAccuracy: mastery.recentAccuracy,
-            updatedAt: new Date(),
-          },
-        });
-      }
+          }),
+      );
+      writes.push(
+        db
+          .insert(assessmentAttempts)
+          .values({
+            ...key,
+            answer: item.answer,
+            isCorrect: correct,
+            metadata: { source: "diagnostic", curriculumTopicId: q.topicId },
+          }),
+      );
     }
-
-    return NextResponse.json({
-      score,
-      total: body.answers.length,
-      percentage: body.answers.length ? Math.round((score / body.answers.length) * 100) : 0,
-      completedAt: new Date().toISOString(),
-    });
-  } catch (error) {
-    console.error("Diagnostic submission failed:", error);
-    return NextResponse.json({ error: "Unable to save the diagnostic." }, { status: 500 });
+    const [first, ...rest] = writes;
+    await db.batch([first, ...rest]);
+    return Response.json({ score, total: expected.length });
+  } catch {
+    return fail("Unable to save the diagnostic.", 500);
   }
 }
