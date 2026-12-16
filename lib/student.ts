@@ -1,3 +1,4 @@
+import { services } from "./services";
 import { identity } from "./auth";
 import { getDb } from "./db";
 import {
@@ -12,6 +13,7 @@ export function fail(error: string, status = 400) {
   return Response.json({ error }, { status });
 }
 export async function owner(request?: Request) {
+  if (!services()) return fail("Account service unavailable.", 503);
   if (
     request?.method === "POST" &&
     (request.headers.get("origin") !==

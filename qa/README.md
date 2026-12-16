@@ -12,3 +12,7 @@ Use Node 24, Python with Playwright and Chromium, and an empty local environment
 2. Review the age and guardian flow, privacy notice, retention, and recovery for unlinked profiles before admitting students. Test shared device navigation and cookie expiry.
 3. Version the question bank and add reviewed Chemistry and Economics content before enabling those choices. Keep baseline evidence separate from future practice. The current unique mastery insert only supports one initial assessment per topic.
 4. Add dated plans, task completion, learning sessions, and repeated practice before calculating long-term mastery. Review sources and teaching safeguards before enabling AI explanations.
+
+## Preview isolation
+
+A Vercel preview pauses accounts by default. Keep the inherited DATABASE_URL and NEON_AUTH_BASE_URL available for comparison. Only after verifying that a separate test branch and its auth service are isolated, set PILOT_DATABASE_URL and PILOT_AUTH_BASE_URL for that Git branch only. The guard rejects missing settings and matching endpoint hosts, including pooled variants. Host comparison alone cannot establish branch identity. Never set pilot variables to another endpoint of the production branch.

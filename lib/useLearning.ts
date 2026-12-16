@@ -29,7 +29,7 @@ export function useLearning() {
       signal: controller.signal,
     })
       .then(async (response) => {
-        if (response.status === 401) return router.replace("/account");
+        if (response.status === 503 || response.status === 401) return router.replace("/account");
         if (response.status === 404) return router.replace("/onboarding");
         if (!response.ok) throw new Error();
         const value: Learning = await response.json();
